@@ -1,0 +1,412 @@
+use BancoDB;
+
+ALTER TABLE [relaciones].[Reclamo]
+ADD 
+    [CanalCodigo] NVARCHAR(16) NULL,
+    [SucursalId]  BIGINT       NULL,
+    [Prioridad]   NVARCHAR(16) NULL;
+GO
+
+
+ALTER TABLE [relaciones].[Reclamo]  WITH CHECK 
+ADD CONSTRAINT [FK_Reclamo_Canal]
+    FOREIGN KEY([CanalCodigo])
+    REFERENCES [canales].[Canal]([Codigo]);
+GO
+
+ALTER TABLE [relaciones].[Reclamo]  WITH CHECK 
+ADD CONSTRAINT [FK_Reclamo_Sucursal]
+    FOREIGN KEY([SucursalId])
+    REFERENCES [nucleo].[Sucursal]([SucursalId]);
+GO
+
+
+ALTER TABLE [relaciones].[InteraccionCliente]
+ADD [ReclamoId] BIGINT NULL;
+GO
+
+ALTER TABLE [relaciones].[InteraccionCliente]  WITH CHECK 
+ADD CONSTRAINT [crmClienteInteraction_Reclamo]
+FOREIGN KEY([ReclamoId])
+REFERENCES [relaciones].[Reclamo]([ReclamoId]);
+GO
+
+==============================================================================
+--COMANDOS PARA ELIMINAR DATOS
+
+DELETE FROM relaciones.InteraccionCliente;  
+DELETE FROM relaciones.Reclamo;
+==============================================================================
+
+-- 4_Poblar_Reclamo_(reclamos realistas)
+DROP PROCEDURE IF EXISTS PoblarRelaciones_Reclamo;
+GO
+CREATE PROCEDURE PoblarRelaciones_Reclamo
+    @CantidadReclamos INT = 150   -- puedes cambiar este valor si quieres más/menos
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @i INT = 1;
+
+    -- Clientes con su sucursal (para que Reclamo tenga SucursalId consistente)
+    DECLARE @Clientes TABLE (
+        RowNum INT IDENTITY(1,1),
+        ClienteId BIGINT,
+        SucursalId BIGINT
+    );
+
+    INSERT INTO @Clientes (ClienteId, SucursalId)
+    SELECT ClienteId, SucursalPrincipalId
+    FROM nucleo.Cliente
+    ORDER BY ClienteId;
+
+    DECLARE @MaxCli INT;
+    SELECT @MaxCli = COUNT(*) FROM @Clientes;
+    IF @MaxCli = 0 RETURN;
+
+    DECLARE 
+        @ClienteId   BIGINT,
+        @SucursalId  BIGINT,
+        @AbiertoEn   DATETIME2(3),
+        @CerradoEn   DATETIME2(3),
+        @Estado      TINYINT,
+        @Categoria   NVARCHAR(64),
+        @CanalCodigo NVARCHAR(16),
+        @Prioridad   NVARCHAR(16),
+        @IdExterno   NVARCHAR(64),
+        @DiasOffset  INT,
+        @Duracion    INT,
+        @Rnd         INT;
+
+    WHILE @i <= @CantidadReclamos
+    BEGIN
+        -- Rotamos clientes
+        SELECT 
+            @ClienteId  = ClienteId,
+            @SucursalId = ISNULL(SucursalId,
+                                 (SELECT TOP 1 SucursalId FROM nucleo.Sucursal ORDER BY SucursalId))
+        FROM @Clientes
+        WHERE RowNum = ((@i-1) % @MaxCli) + 1;
+
+        -- IdExterno idempotente para no duplicar si se vuelve a ejecutar
+        SET @IdExterno = CONCAT('EXT-REC-', @i);
+
+        IF NOT EXISTS (SELECT 1 FROM relaciones.Reclamo WHERE IdExterno = @IdExterno)
+        BEGIN
+            ------------------------------------------------------------------
+            -- Fecha_reclamo: aleatorio en últimos 730 días - 2años
+            ------------------------------------------------------------------
+            SET @DiasOffset = ABS(CHECKSUM(NEWID())) % 730;
+            SET @AbiertoEn  = DATEADD(DAY, -@DiasOffset, CONVERT(DATE, GETDATE()));
+
+            ------------------------------------------------------------------
+            -- EstadO_fecha_cierre
+            -- 70% CERRADO, 20% ABIERTO, 10% ESCALADO
+            ------------------------------------------------------------------
+            SET @Rnd = ABS(CHECKSUM(NEWID())) % 100;
+
+            IF @Rnd < 70
+            BEGIN
+                -- CERRADO
+                SET @Estado = 3;   -- CERRADO
+                SET @Duracion = 1 + (ABS(CHECKSUM(NEWID())) % 30); -- 1 a 30 días
+                SET @CerradoEn = DATEADD(DAY, @Duracion, @AbiertoEn);
+                IF (@CerradoEn > GETDATE()) SET @CerradoEn = GETDATE();
+            END
+            ELSE IF @Rnd < 90
+            BEGIN
+                -- ABIERTO (aún sin cerrar)
+                SET @Estado = 1;   -- ABIERTO
+                SET @CerradoEn = NULL;
+            END
+            ELSE
+            BEGIN
+                -- ESCALADO
+                SET @Estado = 4;   -- ESCALADO
+                SET @CerradoEn = NULL;
+            END
+
+            ------------------------------------------------------------------
+            -- Categoría_reclamo_(tipo de problema)
+            ------------------------------------------------------------------
+            SET @Categoria =
+                CASE ((@i-1) % 5) + 1
+                    WHEN 1 THEN N'OPERACIONES'
+                    WHEN 2 THEN N'TARJETAS'
+                    WHEN 3 THEN N'PLATAFORMA_DIGITAL'
+                    WHEN 4 THEN N'CAJEROS'
+                    ELSE N'PRESTAMOS'
+                END;
+
+            ------------------------------------------------------------------
+            -- Canal_reclamo_SUC / CALL / WEB
+            ------------------------------------------------------------------
+            SET @Rnd = ABS(CHECKSUM(NEWID())) % 100;
+            SET @CanalCodigo =
+                CASE 
+                    WHEN @Rnd < 50 THEN 'SUC'   -- 50% sucursal
+                    WHEN @Rnd < 80 THEN 'CALL'  -- 30% call center
+                    ELSE 'WEB'                  -- 20% web
+                END;
+
+            ------------------------------------------------------------------
+            -- Prioridad_BAJA / MEDIA / ALTA
+            -- 20%_ALTA, 40%_MEDIA, 40%_BAJA
+            ------------------------------------------------------------------
+            SET @Rnd = ABS(CHECKSUM(NEWID())) % 100;
+            SET @Prioridad =
+                CASE 
+                    WHEN @Rnd < 20 THEN N'ALTA'
+                    WHEN @Rnd < 60 THEN N'MEDIA'
+                    ELSE N'BAJA'
+                END;
+
+            ------------------------------------------------------------------
+            -- Insert_reclamo
+            ------------------------------------------------------------------
+            INSERT INTO relaciones.Reclamo
+            (
+                ClienteId,
+                AbiertoEn,
+                CerradoEn,
+                Categoria,
+                Detalles,
+                Estado,
+                IdExterno,
+                CanalCodigo,
+                SucursalId,
+                Prioridad,
+                CreadoEn,
+                CreadoPor,
+                ModificadoEn,
+                ModificadoPor
+            )
+            VALUES
+            (
+                @ClienteId,
+                @AbiertoEn,
+                @CerradoEn,
+                @Categoria,
+                CONCAT('Detalles del reclamo ', @i),
+                @Estado,
+                @IdExterno,
+                @CanalCodigo,
+                @SucursalId,
+                @Prioridad,
+                GETDATE(), 'admin', NULL, NULL
+            );
+        END
+
+        SET @i = @i + 1;
+    END
+END
+GO
+
+
+==============================================================================
+==============================================================================
+
+--5_Poblar_InteraccionCliente_(interacciones ligadas a Reclamos + generales)
+DROP PROCEDURE IF EXISTS PoblarRelaciones_InteraccionCliente;
+GO
+CREATE PROCEDURE PoblarRelaciones_InteraccionCliente
+    @InteraccionesGenerales INT = 60  -- además de las ligadas a reclamos
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- A)Interacciones_vinculadas_Reclamos
+    
+    DECLARE @Reclamos TABLE
+    (
+        RowNum     INT IDENTITY(1,1),
+        ReclamoId  BIGINT,
+        ClienteId  BIGINT,
+        AbiertoEn  DATETIME2(3),
+        CanalCodigo NVARCHAR(16)
+    );
+
+    INSERT INTO @Reclamos (ReclamoId, ClienteId, AbiertoEn, CanalCodigo)
+    SELECT ReclamoId, ClienteId, AbiertoEn, CanalCodigo
+    FROM relaciones.Reclamo;
+
+    DECLARE @MaxRec INT;
+    SELECT @MaxRec = COUNT(*) FROM @Reclamos;
+
+    DECLARE 
+        @i              INT = 1,
+        @ReclamoId      BIGINT,
+        @ClienteId      BIGINT,
+        @AbiertoEn      DATETIME2(3),
+        @CanalCodigoRec NVARCHAR(16),
+        @OcurridoEn     DATETIME2(3),
+        @IdExterno      NVARCHAR(64),
+        @Rnd            INT;
+
+    WHILE @i <= @MaxRec
+    BEGIN
+        SELECT 
+            @ReclamoId      = ReclamoId,
+            @ClienteId      = ClienteId,
+            @AbiertoEn      = AbiertoEn,
+            @CanalCodigoRec = ISNULL(CanalCodigo,'SUC')
+        FROM @Reclamos
+        WHERE RowNum = @i;
+
+        --1)Primer_contacto_(si no existe)
+        
+	SET @IdExterno = CONCAT('EXT-INTCLI-REC-', @ReclamoId, '-1');
+
+        IF NOT EXISTS (SELECT 1 FROM relaciones.InteraccionCliente WHERE IdExterno = @IdExterno)
+        BEGIN
+            -- Primer contacto dentro de las primeras 24 horas
+            SET @OcurridoEn = DATEADD(HOUR, 1 + (ABS(CHECKSUM(NEWID())) % 24), @AbiertoEn);
+            IF (@OcurridoEn > GETDATE()) SET @OcurridoEn = GETDATE();
+
+            INSERT INTO relaciones.InteraccionCliente
+            (
+                ClienteId,
+                CanalCodigo,
+                OcurridoEn,
+                Asunto,
+                Notas,
+                Estado,
+                IdExterno,
+                ReclamoId,
+                CreadoEn,
+                CreadoPor,
+                ModificadoEn,
+                ModificadoPor
+            )
+            VALUES
+            (
+                @ClienteId,
+                @CanalCodigoRec,
+                @OcurridoEn,
+                CONCAT('Primer contacto reclamo ', @ReclamoId),
+                CONCAT('Primer contacto para reclamo ', @ReclamoId),
+                1,  -- estado "abierto/en curso" para la interacción
+                @IdExterno,
+                @ReclamoId,
+                GETDATE(), 'admin', NULL, NULL
+            );
+        END
+
+        --2)Segundo_contacto_(solo 60% de los reclamos)
+        
+	SET @Rnd = ABS(CHECKSUM(NEWID())) % 100;
+        IF @Rnd < 60
+        BEGIN
+            SET @IdExterno = CONCAT('EXT-INTCLI-REC-', @ReclamoId, '-2');
+
+            IF NOT EXISTS (SELECT 1 FROM relaciones.InteraccionCliente WHERE IdExterno = @IdExterno)
+            BEGIN
+                -- Segundo contacto 1 a 10 días después de abierto
+                SET @OcurridoEn = DATEADD(DAY, 1 + (ABS(CHECKSUM(NEWID())) % 10), @AbiertoEn);
+                IF (@OcurridoEn > GETDATE()) SET @OcurridoEn = GETDATE();
+
+                INSERT INTO relaciones.InteraccionCliente
+                (
+                    ClienteId,
+                    CanalCodigo,
+                    OcurridoEn,
+                    Asunto,
+                    Notas,
+                    Estado,
+                    IdExterno,
+                    ReclamoId,
+                    CreadoEn,
+                    CreadoPor,
+                    ModificadoEn,
+                    ModificadoPor
+                )
+                VALUES
+                (
+                    @ClienteId,
+                    @CanalCodigoRec,
+                    @OcurridoEn,
+                    CONCAT('Seguimiento reclamo ', @ReclamoId),
+                    CONCAT('Seguimiento del reclamo ', @ReclamoId),
+                    1,
+                    @IdExterno,
+                    @ReclamoId,
+                    GETDATE(), 'admin', NULL, NULL
+                );
+            END
+        END
+
+        SET @i = @i + 1;
+    END
+
+    --B)_Interacciones_generales_(sin ReclamoId, consultas, info)
+    
+    DECLARE @Clientes TABLE (RowNum INT IDENTITY(1,1), ClienteId BIGINT);
+    INSERT INTO @Clientes (ClienteId)
+    SELECT ClienteId FROM nucleo.Cliente ORDER BY ClienteId;
+
+    DECLARE @MaxCli INT;
+    SELECT @MaxCli = COUNT(*) FROM @Clientes;
+    IF @MaxCli = 0 RETURN;
+
+    SET @i = 1;
+    DECLARE @ClienteIdGen BIGINT;
+    DECLARE @CanalCodigoGen NVARCHAR(16);
+
+    WHILE @i <= @InteraccionesGenerales
+    BEGIN
+        SELECT @ClienteIdGen = ClienteId FROM @Clientes WHERE RowNum = ((@i-1) % @MaxCli) + 1;
+
+        SET @Rnd = ABS(CHECKSUM(NEWID())) % 100;
+        SET @CanalCodigoGen =
+            CASE 
+                WHEN @Rnd < 40 THEN 'SUC'
+                WHEN @Rnd < 75 THEN 'CALL'
+                ELSE 'WEB'
+            END;
+
+        SET @OcurridoEn = DATEADD(HOUR, -@i, GETDATE());
+        SET @IdExterno = CONCAT('EXT-INTCLI-GEN-', @i);
+
+        IF NOT EXISTS (SELECT 1 FROM relaciones.InteraccionCliente WHERE IdExterno = @IdExterno)
+        BEGIN
+            INSERT INTO relaciones.InteraccionCliente
+            (
+                ClienteId,
+                CanalCodigo,
+                OcurridoEn,
+                Asunto,
+                Notas,
+                Estado,
+                IdExterno,
+                ReclamoId,
+                CreadoEn,
+                CreadoPor,
+                ModificadoEn,
+                ModificadoPor
+            )
+            VALUES
+            (
+                @ClienteIdGen,
+                @CanalCodigoGen,
+                @OcurridoEn,
+                CONCAT('Consulta general ', @i),
+                CONCAT('Interacción general (sin reclamo) ', @i),
+                1,
+                @IdExterno,
+                NULL,              -- sin reclamo asociado
+                GETDATE(), 'admin', NULL, NULL
+            );
+        END
+
+        SET @i = @i + 1;
+    END
+END
+GO
+
+
+==============================================================================
+--Para ejecutar
+
+EXEC PoblarRelaciones_Reclamo;          
+EXEC PoblarRelaciones_InteraccionCliente;   

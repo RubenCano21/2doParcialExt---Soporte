@@ -1,0 +1,154 @@
+CREATE DATABASE Parcial2_Reclamos;
+GO
+
+USE Parcial2_Reclamos;
+GO
+
+/* ===========================
+   DIMENSIONES
+   =========================== */
+
+CREATE TABLE dbo.DimTiempo (
+    TiempoId      INT           NOT NULL PRIMARY KEY,
+    Fecha          DATE          NOT NULL,
+    Anio           INT           NOT NULL,
+    Mes            INT           NOT NULL,
+    NombreMes      NVARCHAR(20)  NOT NULL,
+    Dia            INT           NOT NULL
+);
+
+CREATE TABLE dbo.DimCliente (
+    ClienteId            INT IDENTITY(1,1) PRIMARY KEY,
+    ClienteId             INT           NOT NULL,   -- nucleo.Cliente
+    NombreCompleto        NVARCHAR(200) NULL,
+    Genero                NVARCHAR(20)  NULL,
+    TipoCliente           NVARCHAR(50)  NULL,
+    EdadActual            INT           NULL,
+    SucursalPrincipalId   INT           NULL
+);
+
+CREATE TABLE dbo.DimSucursal (
+    SucursalId      INT IDENTITY(1,1) PRIMARY KEY,
+    SucursalId       INT            NOT NULL,   -- nucleo.Sucursal
+    NombreSucursal   NVARCHAR(100)  NULL,
+    Ciudad           NVARCHAR(100)  NULL,
+    Region           NVARCHAR(100)  NULL
+);
+
+CREATE TABLE dbo.DimCategoriaReclamo (
+    CategoriaReclamoId   INT IDENTITY(1,1) PRIMARY KEY,
+    CategoriaCodigo       INT            NOT NULL,
+    CategoriaNombre       NVARCHAR(100)  NOT NULL
+);
+
+ALTER TABLE dbo.DimCategoriaReclamo
+ALTER COLUMN CategoriaCodigo NVARCHAR(64) NOT NULL;
+GO
+
+/* ===========================
+   FACT_TABLE
+   =========================== */
+
+CREATE TABLE dbo.FactReclamo (
+    FactReclamoId         INT IDENTITY(1,1) PRIMARY KEY,
+
+    -- FK hacia Dimensiones
+    ClienteId            INT NOT NULL,
+    SucursalId           INT NOT NULL,
+    CategoriaReclamoId   INT NOT NULL,
+    TiempoReclamoId      INT NOT NULL,    -- fecha_reclamo
+    TiempoRespuestaId    INT NULL,        -- fecha_primera_respuesta (si existe)
+
+    -- Métricas
+    TiempoRespuestaHoras  DECIMAL(18,2) NULL,  
+    RespondidoFg        BIT NOT NULL,    
+    ResueltoFg          BIT NOT NULL,    
+    NoResueltoFg        BIT NOT NULL,    
+    CantidadReclamos      INT NOT NULL     -- siempre 1
+);
+
+-- Foreign Keys
+ALTER TABLE dbo.FactReclamo
+ADD CONSTRAINT FK_FactReclamo_DimCliente
+    FOREIGN KEY (ClienteId) REFERENCES dbo.DimCliente (ClienteId);
+
+ALTER TABLE dbo.FactReclamo
+ADD CONSTRAINT FK_FactReclamo_DimSucursal
+    FOREIGN KEY (SucursalId) REFERENCES dbo.DimSucursal (SucursalId);
+
+ALTER TABLE dbo.FactReclamo
+ADD CONSTRAINT FK_FactReclamo_DimCategoria
+    FOREIGN KEY (CategoriaReclamoId) REFERENCES dbo.DimCategoriaReclamo (CategoriaReclamoId);
+
+ALTER TABLE dbo.FactReclamo
+ADD CONSTRAINT FK_FactReclamo_DimTiempoReclamo
+    FOREIGN KEY (TiempoReclamoId) REFERENCES dbo.DimTiempo (TiempoId);
+
+ALTER TABLE dbo.FactReclamo
+ADD CONSTRAINT FK_FactReclamo_DimTiempoRespuesta
+    FOREIGN KEY (TiempoRespuestaId) REFERENCES dbo.DimTiempo (TiempoId);
+
+
+
+/* ===========================
+   CONSULTAS_DE_VALIDACIÓN
+   =========================== */
+
+SELECT TOP 10 *
+FROM Parcial2_Reclamos.dbo.DimTiempo
+ORDER BY Fecha;
+
+SELECT TOP 10 *
+FROM Parcial2_Reclamos.dbo.DimCliente;
+
+SELECT TOP 10 *
+FROM Parcial2_Reclamos.dbo.DimSucursal;
+
+SELECT *
+FROM Parcial2_Reclamos.dbo.DimCategoriaReclamo;
+
+USE BancoDB;
+GO
+
+SELECT *
+FROM relaciones.Reclamo;
+
+SELECT TOP 20 *
+FROM Parcial2_Reclamos.dbo.FactReclamo;
+
+SELECT 
+    AVG(CAST(TiempoRespuestaHoras AS FLOAT)) AS PromedioHorasRespuesta
+FROM Parcial2_Reclamos.dbo.FactReclamo;
+
+SELECT 
+    COUNT(*) AS TotalReclamos,
+    SUM(RespondidoFg) AS CantidadRespondidos,
+    SUM(ResueltoFg) AS CantidadResueltos,
+    SUM(NoResueltoFg) AS CantidadNoResueltos,
+    1.0 * SUM(RespondidoFg) / COUNT(*) AS PorcRespondidos,
+    1.0 * SUM(ResueltoFg) / COUNT(*) AS PorcResueltos,
+    1.0 * SUM(NoResueltoFg) / COUNT(*) AS PorcNoResueltos
+FROM Parcial2_Reclamos.dbo.FactReclamo;
+
+SELECT 
+    COUNT(*) AS TotalReclamos,
+    SUM(CAST(RespondidoFg AS INT)) AS CantidadRespondidos,
+    SUM(CAST(ResueltoFg   AS INT)) AS CantidadResueltos,
+    SUM(CAST(NoResueltoFg AS INT)) AS CantidadNoResueltos,
+    1.0 * SUM(CAST(RespondidoFg AS INT)) / COUNT(*) AS PorcRespondidos,
+    1.0 * SUM(CAST(ResueltoFg   AS INT)) / COUNT(*) AS PorcResueltos,
+    1.0 * SUM(CAST(NoResueltoFg AS INT)) / COUNT(*) AS PorcNoResueltos
+FROM Parcial2_Reclamos.dbo.FactReclamo;
+
+=========================================================================
+
+USE Parcial2_Reclamos;
+GO
+
+SELECT COLUMN_NAME, DATA_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_NAME = 'FactReclamo';
+
+SELECT *
+FROM FactReclamo
+WHERE RespondidoFlag = 1 AND ResueltoFlag = 1;
